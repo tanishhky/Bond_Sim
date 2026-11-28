@@ -80,13 +80,14 @@ def part_b(P: pd.DataFrame, K: int, J: int, as_of: int, horizons=(10, 25), L_sho
             for H in horizons:
                 rng = np.random.default_rng(zlib.crc32(f"{c}-{H}".encode()))
                 base = cc.simulate(blk, c, K, H, rng)
-                variants = {"stance": (lev.Criteria(horizon_years=H, actual_stance=True), tier)}
+                main = lev.Criteria(horizon_years=H, actual_stance=True, flip_point=True)
+                variants = {"stance+flip": (main, tier)}
                 if H == horizons[0]:
+                    variants["stance only"] = (lev.Criteria(horizon_years=H, actual_stance=True), tier)
                     variants["capacity"] = (lev.Criteria(horizon_years=H,
                                                          feasible=lambda d, f=feas_q: np.full_like(d, f)), tier)
                     if tier_name == "T3":
-                        variants["stance_no_backstop"] = (lev.Criteria(horizon_years=H, actual_stance=True),
-                                                          lev.TIER_PROFILES["T3_no_backstop"])
+                        variants["stance+flip, no backstop"] = (main, lev.TIER_PROFILES["T3_no_backstop"])
                 for vname, (crit, tier_v) in variants.items():
                     for name, use in lev.USES.items():
                         draws = lev.Draws.sample(use, tier_v, J, np.random.default_rng(11))
@@ -105,7 +106,8 @@ def part_b(P: pd.DataFrame, K: int, J: int, as_of: int, horizons=(10, 25), L_sho
                                      "L_star_central": L_c, "L_star_conservative": L_cons,
                                      "L_selffin_central": cur_c.attrs["L_selffin"],
                                      "L_selffin_conservative": cur_k.attrs["L_selffin"],
-                                     "fail_stab": res.fail_reasons["stabilizable"]})
+                                     "fail_stab": res.fail_reasons["stabilizable"],
+                                     "fail_flip": res.fail_reasons["below_flip"]})
     return pd.DataFrame(rows)
 
 
@@ -116,7 +118,7 @@ def part_c(P: pd.DataFrame, K: int, J: int, as_of: int, H: int = 10) -> pd.DataF
         rng = np.random.default_rng(zlib.crc32(f"T4-{c}".encode()))
         base = cc.simulate(blk, c, K, H, rng)
         g_trend = float(blk.long_run(c)[1])
-        crit = lev.Criteria(horizon_years=H, actual_stance=True)
+        crit = lev.Criteria(horizon_years=H, actual_stance=True, flip_point=True)
         for fx_share in (0.0, 0.4):
             # ILLUSTRATIVE: depreciation of 3 points per point of growth shortfall below trend
             dep = fx_share * 3.0 * np.maximum(g_trend - base.g, 0.0)
@@ -160,9 +162,10 @@ def write_doc(A: pd.DataFrame, B: pd.DataFrame, C: pd.DataFrame, as_of: int) -> 
             lines.append("")
     lines += [f"## B. Leverage capacity as of {as_of} (T1-T3)", "",
               "Program: 5% of GDP, borrowed and spent over the use's build period. Default success test "
-              "(\"stance\", the engine's P-04 benchmark): at the horizon, the path's own trailing three-year "
-              "primary balance covers the balance that stabilizes the debt ratio at trailing r and g, so the "
-              "ratio is not rising under the policy actually run. \"capacity\" (10 years only) instead asks "
+              "(\"stance+flip\"): at the horizon, (1) the path's own trailing three-year primary balance covers "
+              "the balance that stabilizes the debt ratio at trailing r and g (the engine's P-04 benchmark), and "
+              "(2) when r < g, the ratio sits below the flipping point where the tier premium lifts r to g. "
+              "\"stance only\" drops (2) and is level-blind under r < g. \"capacity\" (10 years only) instead asks "
               "whether the stabilizing balance is within the 90th percentile of the country's own primary "
               "balance over the last 30 years. P_base: the same test with no program on the same paths. "
               "L*: the largest program within 5 points of P_base (grid to 40% of GDP; 40% means the test "

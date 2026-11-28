@@ -105,6 +105,20 @@ def test_criteria_switch_independently():
     assert not lev.success(path, lev.Criteria(gfn_cap=0.10), 1)["success"].any()
 
 
+def test_flip_point_closes_the_level_blind_spot_when_r_below_g():
+    """With r < g the stance test passes at any debt level; the flip test fails once
+    the ratio passes anchor + (g - r) * 1e4 / slope points: here 0.6 + 40 / 100 = 1.0.
+    Starting at 0.7 the ratio ends near 0.58; starting at 1.5 it ends near 1.24."""
+    for d0, expect in ((0.7, True), (1.5, False)):
+        base = _flat_base(K=2, r=0.03, g=0.05, pb=0.0, d0=d0)
+        path = lev.debt_paths(base)
+        stance = lev.success(path, lev.Criteria(actual_stance=True), 1)
+        flip = lev.success(path, lev.Criteria(actual_stance=True, flip_point=True), 1,
+                           slope_rows=np.full(2, 5.0), anchor=0.6)
+        assert stance["success"].all()
+        assert flip["success"].all() == expect
+
+
 def test_safe_leverage_is_the_leading_run():
     rng = np.random.default_rng(1)
     K, H = 300, 10

@@ -198,8 +198,9 @@ USES: Dict[str, UseOfFunds] = {
         name="public_rd",
         level_effect=Range(1.4, 1.75, 2.1, "Fieldhouse and Mertens 2024 (Dallas Fed WP 2305r2): implied returns "
                                            "140-210% on nondefense R&D capital, p.2"),
-        lag_years=Range(5.0, 8.0, 12.0, "Fieldhouse and Mertens: TFP effects significant at 8 to 15 year horizons, "
-                                         "p.4; range STATED"),
+        lag_years=Range(2.0, 5.0, 8.0, "STATED: lag after spending. Fieldhouse and Mertens' 8-15 year horizon "
+                                        "(p.4) runs from the appropriations shock and includes the spend-out, which "
+                                        "the 3-year build already carries"),
         ramp_years=4.0,
         decay=Range(0.10, 0.15, 0.20, "STATED: R&D capital depreciation; Fieldhouse-Mertens p.35 show the elasticity "
                                        "halves (0.18 to 0.09) as depreciation goes from zero to twice BEA's"),
@@ -427,16 +428,25 @@ class Criteria:
     own trailing primary balance must cover pb*, i.e. the debt ratio is not rising
     under the policy actually being run (Bohn's test in trigger form). Otherwise
     ``feasible`` gives the balance the country can deliver at debt d (a capacity
-    view); None switches the test off."""
+    view); None switches the test off.
+
+    The stance test is level-blind when r < g: a higher ratio then lowers pb*, so
+    more debt looks *more* stable. ``flip_point=True`` adds the level test that
+    closes that hole: at H the ratio must sit below the point where the tier's
+    premium lifts r to g, d_flip = anchor + (g - r) * 100 / slope (Mehrotra and
+    Sergeyev's "flipping point", here built from the model's own premium slope,
+    drawn per parameter draw). When r >= g already, the stance test governs."""
     horizon_years: float = 10.0
     window_years: float = 3.0
     feasible: Optional[FeasibleFn] = None      # pb the country can deliver at debt d; None = test off
     actual_stance: bool = False                # overrides ``feasible``
+    flip_point: bool = False                   # level test: stay below the ratio where the premium makes r >= g
     debt_limit: Optional[float] = None         # ratio; None = test off
     gfn_cap: Optional[float] = None            # share of GDP; None = test off
 
 
-def success(path: Dict[str, np.ndarray], crit: Criteria, ppy: int) -> Dict[str, np.ndarray]:
+def success(path: Dict[str, np.ndarray], crit: Criteria, ppy: int, slope_rows: Optional[np.ndarray] = None,
+            anchor: float = 0.6) -> Dict[str, np.ndarray]:
     H = min(int(round(crit.horizon_years * ppy)), path["r"].shape[1])
     w = max(int(round(crit.window_years * ppy)), 1)
     d = path["d"]
@@ -450,8 +460,14 @@ def success(path: Dict[str, np.ndarray], crit: Criteria, ppy: int) -> Dict[str, 
         ok_stab = np.ones(len(dH), bool) if crit.feasible is None else pb_star <= crit.feasible(dH)
     ok_lim = np.ones(len(dH), bool) if crit.debt_limit is None else d[:, 1:H + 1].max(axis=1) <= crit.debt_limit
     ok_roll = np.ones(len(dH), bool) if crit.gfn_cap is None else path["gfn"][:, :H].max(axis=1) <= crit.gfn_cap
-    return {"success": ok_stab & ok_lim & ok_roll, "stabilizable": ok_stab, "under_limit": ok_lim,
-            "rollover": ok_roll, "d_H": dH, "pb_star_H": pb_star}
+    ok_flip = np.ones(len(dH), bool)
+    if crit.flip_point and slope_rows is not None:
+        # premium = slope_bps * points / 1e4, so r + premium = g at points = (g - r) * 1e4 / slope
+        room = np.maximum(gbar - rbar, 0.0) * 1e4 / np.maximum(slope_rows, 1e-9)      # points of debt/GDP
+        d_flip = anchor + room / 100.0
+        ok_flip = (gbar <= rbar) | (dH <= d_flip)
+    return {"success": ok_stab & ok_lim & ok_roll & ok_flip, "stabilizable": ok_stab, "under_limit": ok_lim,
+            "rollover": ok_roll, "below_flip": ok_flip, "d_H": dH, "pb_star_H": pb_star}
 
 
 # ── the metric ──────────────────────────────────────────────────────────────
@@ -462,11 +478,18 @@ class LeverageResult:
     use: str
     tier: str
     horizon_years: float
-    p_base: float                    # P(success) with no program, same paths
+    p_base: float                    # P(success) with no program, same paths (median across draws)
     p_with: np.ndarray               # (J,) P(success) per parameter draw
     p_self_financing: np.ndarray     # (J,) P(d_H with <= d_H without)
     debt_cost_q: pd.DataFrame        # quantiles of d_H(with) - d_H(without) per draw summary
     fail_reasons: Dict[str, float]   # share of paths failing each test, central draw pooled
+    p_base_draws: Optional[np.ndarray] = None   # (J,) baseline P(success) per draw (the flip test uses the draw's slope)
+
+    @property
+    def dp(self) -> np.ndarray:
+        """(J,) paired change in P(success): same paths, same parameter draw."""
+        base = self.p_base if self.p_base_draws is None else self.p_base_draws
+        return self.p_with - base
 
     def band(self, q=(0.05, 0.5, 0.95)) -> Tuple[float, ...]:
         return tuple(float(np.quantile(self.p_with, x)) for x in q)
@@ -476,7 +499,8 @@ class LeverageResult:
         sf = self.p_self_financing
         return pd.Series({"use": self.use, "tier": self.tier, "L": self.L, "H": self.horizon_years,
                           "P_base": self.p_base, "P_with_med": mid, "P_with_q05": lo, "P_with_q95": hi,
-                          "dP_med": mid - self.p_base, "P_selffin_med": float(np.median(sf)),
+                          "dP_med": float(np.median(self.dp)), "dP_q05": float(np.quantile(self.dp, 0.05)),
+                          "P_selffin_med": float(np.median(sf)),
                           "debt_cost_med": float(self.debt_cost_q.loc[0.5, "pooled"]),
                           "debt_cost_q95": float(self.debt_cost_q.loc[0.95, "pooled"])})
 
@@ -493,25 +517,27 @@ def evaluate_leverage(base: BasePaths, L: float, use: UseOfFunds, tier: TierProf
     K, H = base.shape
     J = len(draws)
     base_paths = debt_paths(base, fx_dep=fx_dep)
-    base_ok = success(base_paths, crit, base.ppy)
+    slope = np.repeat(draws.slope_bps, K)
+    base_tiled = {k: np.tile(v, (J, 1)) for k, v in base_paths.items()}
+    base_ok = success(base_tiled, crit, base.ppy, slope, tier.premium_anchor)
+    p_base_draws = base_ok["success"].reshape(J, K).mean(axis=1)
     tb = _tile(base, J)
     flows = program_schedule(L, use, draws, H, base.ppy)
     flows_t = {k: np.repeat(v, K, axis=0) for k, v in flows.items()}          # draw-major: rows j*K + k
-    slope = np.repeat(draws.slope_bps, K)
-    d_base_t = np.tile(base_paths["d"], (J, 1))
+    d_base_t = base_tiled["d"]
     fx_t = None if fx_dep is None else np.tile(fx_dep, (J, 1))
     with_paths = debt_paths(tb, flows_t, tier, slope, d_base_t, fx_dep=fx_t)
-    ok = success(with_paths, crit, base.ppy)
+    ok = success(with_paths, crit, base.ppy, slope, tier.premium_anchor)
     Hh = min(int(round(crit.horizon_years * base.ppy)), H)
     cost = with_paths["d"][:, Hh] - d_base_t[:, Hh]
     p_with = ok["success"].reshape(J, K).mean(axis=1)
     p_sf = (cost <= 1e-12).reshape(J, K).mean(axis=1)
     qs = (0.05, 0.25, 0.5, 0.75, 0.95)
     cq = pd.DataFrame({"pooled": np.quantile(cost, qs)}, index=list(qs))
-    fails = {k: float(1.0 - ok[k].mean()) for k in ("stabilizable", "under_limit", "rollover")}
+    fails = {k: float(1.0 - ok[k].mean()) for k in ("stabilizable", "under_limit", "rollover", "below_flip")}
     res = LeverageResult(L=L, use=use.name, tier=tier.tier, horizon_years=crit.horizon_years,
-                         p_base=float(base_ok["success"].mean()), p_with=p_with, p_self_financing=p_sf,
-                         debt_cost_q=cq, fail_reasons=fails)
+                         p_base=float(np.median(p_base_draws)), p_with=p_with, p_self_financing=p_sf,
+                         debt_cost_q=cq, fail_reasons=fails, p_base_draws=p_base_draws)
     obs.event(channel="sim", kind="leverage.evaluate", L=L, use=use.name, tier=tier.tier, K=K, J=J,
               p_base=round(res.p_base, 4), p_with_med=round(float(np.median(p_with)), 4))
     return res
@@ -520,18 +546,19 @@ def evaluate_leverage(base: BasePaths, L: float, use: UseOfFunds, tier: TierProf
 def safe_leverage(base: BasePaths, use: UseOfFunds, tier: TierProfile, crit: Criteria, draws: Draws,
                   alpha: float = 0.05, grid: Sequence[float] = tuple(np.round(np.arange(0.0, 0.305, 0.01), 3)),
                   quantile: float = 0.5, fx_dep: Optional[np.ndarray] = None) -> Tuple[float, pd.DataFrame]:
-    """Largest L on ``grid`` with P(success | L) >= P(success | 0) - alpha, where
-    P(success | L) is the ``quantile`` across parameter draws (0.5 = central,
-    0.05 = conservative). Returns L* and the whole curve."""
+    """Largest L on ``grid`` whose paired change in P(success), same paths and same
+    parameter draw, stays above -alpha at the given ``quantile`` across draws
+    (0.5 = central, 0.05 = conservative). Returns L* and the whole curve."""
     rows = []
     for L in grid:
         res = evaluate_leverage(base, float(L), use, tier, crit, draws, fx_dep=fx_dep)
         rows.append({"L": float(L), "P_base": res.p_base, "P_q": float(np.quantile(res.p_with, quantile)),
                      "P_med": float(np.median(res.p_with)), "P_selffin_med": float(np.median(res.p_self_financing)),
                      "P_selffin_q": float(np.quantile(res.p_self_financing, quantile)),
+                     "dP_q": float(np.quantile(res.dp, quantile)),
                      "debt_cost_med": float(res.debt_cost_q.loc[0.5, "pooled"])})
     curve = pd.DataFrame(rows)
-    L_star = _leading_run(curve, curve["P_q"] >= curve["P_base"] - alpha - 1e-12)
+    L_star = _leading_run(curve, curve["dP_q"] >= -alpha - 1e-12)
     curve.attrs["L_selffin"] = _leading_run(curve, curve["P_selffin_q"] >= 1.0 - alpha - 1e-12, skip_zero=True)
     return L_star, curve
 
